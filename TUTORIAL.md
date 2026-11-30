@@ -50,11 +50,13 @@ Follow these exact wiring steps:
      *(You can use any Yellow port between 2 and 7, but Port 7 is recommended to keep cables neatly separated).*
    * **Do NOT plug the PoE injector into Port 1 yet.**
 
-2. **Connect your Linux PC to Port 1:**
+2. **Connect your Linux PC to the Management Port:**
    * Take your second Ethernet cable.
    * Plug one end into your **Linux PC / laptop Ethernet port**.
-   * Plug the other end specifically into the **leftmost Yellow port (Port 1)**.
-   * *Why Port 1?* Factory firmware isolates the management network (VLAN 960) exclusively to Port 1 in hardware. Ports 2–7 strictly block management traffic on factory units.
+   * Plug the other end into:
+     * **Port 1 (Yellow)** on **`R1.0.33+`** firmware, or
+     * **Port 7 (Yellow)** (or Port 8) on **`R1.0.8`** firmware.
+   * *Why?* Factory firmware isolates the management network (VLAN 960) to specific ports in hardware (Port 1 on `R1.0.33+`, Port 7/8 on `R1.0.8`). On `R1.0.8`, plug PoE power into Port 2–6 instead of Port 7.
 
 3. **Wait 45–60 Seconds for Boot:**
    * Allow the RMDU to finish its internal Linux boot sequence. The green Ethernet LEDs on Port 1 and Port 7 will illuminate.
@@ -99,15 +101,15 @@ Follow these exact wiring steps:
    Simply press **`Enter`** to accept the recommended adapter.
 
 3. **Sit back and watch the automation:**
-   The script performs the complete conversion automatically:
+   The script detects the firmware version (`R1.0.33+` vs `R1.0.8`) and performs the complete conversion automatically:
    * **VLAN 960 Setup:** Creates an 802.1Q subinterface (`vlan960`) with IP `192.168.33.2/24`.
-   * **SSH Activation:** Sends an HTTP trigger to `/SSH_ENABLE` to start Dropbear SSH.
+   * **SSH Activation:** On `R1.0.33+`, sends an HTTP trigger to `/SSH_ENABLE` to start Dropbear SSH. On `R1.0.8`, Dropbear SSH is already active on port 22 (`dropbear -B`).
    * **Hardware Reconfiguration & Read-After-Write Verification:**
      * Removes ASIC port isolation (`PORT_ISOLATION_MASK_GROUP1=0`).
-     * Disables carrier VLAN tags (`VLAN_ENABLED=0`).
+     * Reconfigures carrier VLANs for flat untagged switching (`VLAN_ENABLED=0` on `R1.0.33+`; `PORT_VLAN_TRUNK=0000000000000000` + `VLAN_ENABLED=1` with flat untagged VLAN 10 on `R1.0.8`).
      * Kills TR-069 & CWMP phone-home (`CWMP_ENABLED=0`).
      * Disables Jio MQTT telemetry daemons (`MQTT_ENABLE=0`).
-     * Permanently enables Dropbear SSH and Telnet (`SSH_ENABLE=1`, `TELNET_ENABLE=1`).
+     * Permanently enables Dropbear SSH and Telnet (`SSH_ENABLE=1`, `TELNET_ENABLE=1` on `R1.0.33+`).
      * Creates a persistent backup configuration in `/hw_setting/hw.bin.flat_switch_v2`.
    * **Reboot:** Sends the `reboot` command, tears down the temporary VLAN interface, and waits ~35 seconds for the switch to reboot into flat mode.
    * **Host Network Restoration:** Automatically restores your PC adapter to normal DHCP mode.
@@ -173,7 +175,8 @@ Because your home router uses a different subnet (e.g., `192.168.1.x`), you can 
    You can also SSH into the switch at any time:
    ```bash
    ssh root@192.168.33.1
-   # Password: YG*vd2!C2DL=LYXn3ni@
+   # R1.0.33+ Password: YG*vd2!C2DL=LYXn3ni@
+   # R1.0.8   Password: (none — blank-password Dropbear login)
    ```
 
 5. **Remove the temporary alias when finished:**

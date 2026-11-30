@@ -76,7 +76,7 @@ LOCAL_BACKUP_DIR = "./backups"
 def print_banner():
     print(f"\n{C_BOLD}{C_BLUE}" + "=" * 76)
     print("      COMTREND / JIO RMDU (JRDU4311) HARDWARE CONFIGURATION MANAGER")
-    print("      Developers: junkmahn & Antigravity  |  Special Thanks: Pankaj2867")
+    print("      Developers: junkmahn & Antigravity")
     print("=" * 76 + f"{C_RESET}\n")
 
 

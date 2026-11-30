@@ -1,7 +1,6 @@
 # Comtrend / Jio RMDU (JRDU4311) Flat Gigabit Switch Conversion Guide
 
 > **Developers:** junkmahn & Antigravity  
-> **Special Thanks:** Pankaj2867  
 
 > 📖 **Quick Start:** For a clear, foolproof walkthrough with wiring diagrams and commands, check out the **[Step-by-Step Tutorial](TUTORIAL.md)**.  
 
@@ -253,22 +252,17 @@ When Boa receives an HTTP request for `/SSH_ENABLE`:
 ### 9.2 Factory Device Network Topology Rule
 On a factory-sealed, un-configured RMDU:
 - The internal bridge `br0` (`192.168.33.1`) is isolated behind **VLAN 960** (management VLAN).
-- In the factory switch ASIC configuration (`vlanTable[1]`), VLAN 960 is **only a member on Port 1, Port 8, and CPU**:
-  ```text
-  vlanTable[1] = '960|0|port1, port8, management|'
-  ```
-  Ports 2–7 are tenant data ports and strictly **drop** VLAN 960 in hardware.
-- Therefore:
-  - The PC Ethernet cable **MUST be connected to Port 1 (Yellow)** during initial provisioning.
-  - The PoE power injector can be plugged into **any other port** (e.g., Port 2 or Port 3).
-  - The host PC must tag outgoing frames with **VLAN ID 960** to communicate with `192.168.33.1`.
+- Which physical ports carry VLAN 960 depends on the factory firmware revision:
+  - **`R1.0.33+`:** VLAN 960 is on **Port 1 (Yellow)**, Port 8, and CPU (`vlanTable[1] = '960|0|port1, port8, management|'`). Connect your Linux PC to **Port 1 (Yellow)**.
+  - **`R1.0.8`:** VLAN 960 is on **Port 7 (Yellow)** and **Port 8 (Blue)** (not Port 1), and `PORT_VLAN_TRUNK=0101010101010101` blocks untagged frames on all 8 ports. Connect your Linux PC to **Port 7 (Yellow)** (or Port 8 if not using Port 8 for PoE).
+- The host PC must tag outgoing frames with **VLAN ID 960** (`192.168.33.2/24`) to communicate with `192.168.33.1`.
 
 ### 9.3 Turnkey Python Provisioning Script
-A complete turnkey script is included: [`provision_new_rmdu.py`](provision_new_rmdu.py).
+A complete turnkey script is included: [`provision_new_rmdu.py`](provision_new_rmdu.py). It supports both **`R1.0.33+`** and **`R1.0.8`** factory firmware automatically.
 
 #### How to run it:
-1. Power up the fresh RMDU (via PoE injector on any Yellow port 2–7).
-2. Connect your Linux laptop's Ethernet cable specifically to **Port 1 (Yellow)**.
+1. Power up the fresh RMDU (via PoE injector on a spare Yellow port, e.g., Port 2 or Port 3).
+2. Connect your Linux laptop's Ethernet cable to **Port 1 (Yellow)** (for `R1.0.33+`) or **Port 7 (Yellow)** (for `R1.0.8`).
 3. Run the provisioning script as root:
    ```sh
    sudo ./provision_new_rmdu.py
@@ -293,12 +287,13 @@ Select adapter [1-2] (default: 1):
 #### What the script does automatically:
 1. **VLAN 960 Setup**: Creates 802.1Q subinterface (`vlan960`) with IP `192.168.33.2/24` to communicate with the switch's factory management plane. Includes signal trapping so Ctrl+C cleans up the interface automatically.
 2. **Boot Polling**: Displays a live progress countdown while waiting for the RMDU to finish booting.
-3. **SSH Remote Activation**: Sends HTTP GET to `/SSH_ENABLE`, activating Dropbear SSH in memory and saving `SSH_ENABLE=1` to persistent flash.
-4. **SSH Execution Pipeline**: Authenticates as `root:YG*vd2!C2DL=LYXn3ni@` and executes the conversion steps:
-   - Removes port isolation (`port -i 0` & `flash set PORT_ISOLATION_MASK_GROUP1 0`).
-   - Disables carrier VLANs in flash MIB (`vlan -e 0; flash set VLAN_ENABLED 0`).
-   - Kills TR-069 and Jio MQTT telemetry (`tr069 set tr069_enable 0`, `flash set CWMP_ENABLED 0`, `flash set MQTT_ENABLE 0`).
-   - Permanently enables SSH and Telnet in flash MIB (`SSH_ENABLE=1`, `TELNET_ENABLE=1`).
+3. **SSH Remote Activation**:
+   - On **`R1.0.33+`**: If port 22 is closed, sends HTTP GET to `/SSH_ENABLE`, activating Dropbear SSH and saving `SSH_ENABLE=1` to persistent flash.
+   - On **`R1.0.8`**: Port 22 is already open at boot (`dropbear -B`, blank-password login).
+4. **Firmware Auto-Detection & SSH Execution Pipeline**:
+   - Probes `/etc/version`, `flash get SSH_ENABLE`, and `flash get PORT_VLAN_TRUNK` to classify the target as `r1033` or `r108`.
+   - **`r1033` pipeline:** Removes port isolation (`PORT_ISOLATION_MASK_GROUP1 0`), disables carrier VLANs (`vlan -e 0`, `VLAN_ENABLED 0`), kills TR-069/CWMP and MQTT (`CWMP_ENABLED 0`, `MQTT_ENABLE 0`), and commits `SSH_ENABLE=1` / `TELNET_ENABLE=1`.
+   - **`r108` pipeline:** Removes port isolation (`PORT_ISOLATION_MASK_GROUP1 0`), clears `PORT_VLAN_TRUNK 0000000000000000` (so untagged RJ45 frames are accepted), sets `VLAN_ENABLED 1` with flat untagged VLAN 10 across all ports (`vlan -a -i 10 -p 0 -m 0x1ff -t 0x100`), and disables TR-069/CWMP and MQTT (`CWMP_ENABLED 0`, `MQTT_ENABLE 0`).
 5. **Reboot & Cleanup**: Sends `reboot` command, tears down the temporary host VLAN interface, waits for the switch to reboot into flat mode, and automatically restores your client PC's adapter to normal DHCP.
 
 ---
@@ -307,6 +302,7 @@ Select adapter [1-2] (default: 1):
 
 - `README.md`: Complete technical reference and architecture documentation.
 - `TUTORIAL.md`: Beginner-friendly step-by-step physical cabling and provisioning walkthrough.
-- `provision_new_rmdu.py`: Automated zero-touch network provisioning script for fresh/sealed devices.
+- `provision_new_rmdu.py`: Automated zero-touch network provisioning script for fresh/sealed devices (`R1.0.33+` and `R1.0.8`).
 - `factory_reset_rmdu.py`: Hardware profile switcher (instantly restores factory stock or flat switch config via UART or SSH).
 - `uart_exec.py`: Python serial communication utility with paced chunking to prevent UART FIFO overruns.
+- `tests/test_provision_new_rmdu.py`: Unit tests for firmware detection and conversion pipeline selection in `provision_new_rmdu.py`.

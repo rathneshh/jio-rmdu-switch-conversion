@@ -247,19 +247,112 @@ def trigger_http_endpoint(endpoint_name):
     except Exception as e:
         return False
 
-def execute_remote_ssh_pipeline(commands):
+def classify_firmware_probe(version_text, ssh_enable_out, trunk_out):
+    """Classify target firmware into 'r1033' or 'r108' from SSH probe outputs."""
+    ver_line = ""
+    for line in version_text.splitlines():
+        s = line.strip()
+        if s and not s.startswith("cat ") and not s.endswith("#"):
+            ver_line = s
+            break
+
+    if "SSH_ENABLE=" in ssh_enable_out:
+        return "r1033", ver_line or "R1.0.33+"
+    if "R1.0.8" in version_text or "PORT_VLAN_TRUNK=" in trunk_out:
+        return "r108", ver_line or "R1.0.8"
+    raise RuntimeError(
+        f"Unrecognized RMDU firmware (version={ver_line!r}, "
+        f"SSH_ENABLE={ssh_enable_out!r}, PORT_VLAN_TRUNK={trunk_out!r})"
+    )
+
+def build_conversion_pipeline(fw_profile):
+    """Return the verified flash/switch conversion command list for fw_profile."""
+    common_backup = (
+        "Preserving Original Factory Configuration",
+        "[ -f /hw_setting/hw.bin.orig ] || cp /hw_setting/hw.bin /hw_setting/hw.bin.orig; sync; ls -lh /hw_setting/hw.bin.orig",
+    )
+    common_cwmp = (
+        "Disabling TR-069 & CWMP Phone-Home",
+        "tr069 set tr069_enable 0; flash set CWMP_ENABLED 0; flash set CWMP_INFORM_ENABLE 0; flash get CWMP_ENABLED; flash get CWMP_INFORM_ENABLE",
+    )
+    common_mqtt = (
+        "Disabling Jio MQTT Telemetry Daemon",
+        "flash set MQTT_ENABLE 0; flash get MQTT_ENABLE",
+    )
+    common_final_backup = (
+        "Creating Persistent Flash Backup Copy",
+        "cp /hw_setting/hw.bin /hw_setting/hw.bin.flat_switch_v2 2>/dev/null; sync; ls -lh /hw_setting/hw.bin.flat_switch_v2",
+    )
+    common_isolation = (
+        "Dismantling ASIC Port Isolation",
+        "port -i 0; flash set PORT_ISOLATION_MASK_GROUP1 0; flash get PORT_ISOLATION_MASK_GROUP1",
+    )
+
+    if fw_profile == "r108":
+        return [
+            common_backup,
+            common_isolation,
+            (
+                "Unblocking Untagged Frames on All 8 Ports",
+                "flash set PORT_VLAN_TRUNK 0000000000000000; flash get PORT_VLAN_TRUNK",
+            ),
+            (
+                "Replacing Carrier VLANs with Flat Untagged VLAN 10",
+                "flash set VLAN_TBL_NUM 0; flash set VLAN_ENABLED 1; vlan -a -i 10 -p 0 -m 0x1ff -t 0x100; vlan -l; flash get VLAN_ENABLED; flash get VLAN_TBL_NUM",
+            ),
+            common_cwmp,
+            common_mqtt,
+            common_final_backup,
+        ]
+
+    return [
+        common_backup,
+        common_isolation,
+        (
+            "Disabling Carrier VLANs in Flash MIB",
+            "vlan -e 0; flash set VLAN_ENABLED 0; flash get VLAN_ENABLED",
+        ),
+        common_cwmp,
+        common_mqtt,
+        (
+            "Committing Permanent SSH/Telnet Network Access",
+            "flash set SSH_ENABLE 1; flash set TELNET_ENABLE 1; flash get SSH_ENABLE; flash get TELNET_ENABLE",
+        ),
+        common_final_backup,
+    ]
+
+def open_ssh_session():
+    """Open and authenticate an interactive root SSH session to RMDU_IP."""
     print(f"{C_CYAN}[*] Opening SSH session to {RMDU_ROOT_USER}@{RMDU_IP}:22...{C_RESET}")
     cmd = f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 {RMDU_ROOT_USER}@{RMDU_IP}"
     child = pexpect.spawn(cmd, timeout=10)
-    
-    idx = child.expect(['[Pp]assword:', pexpect.EOF, pexpect.TIMEOUT])
-    if idx != 0:
-        raise RuntimeError("Target did not offer an SSH password prompt.")
-    
-    child.sendline(RMDU_ROOT_PASS)
-    child.expect(['# ', pexpect.TIMEOUT])
-    print(f"{C_GREEN}[+] Authenticated as root! Applying switch conversion rules...{C_RESET}\n")
-    
+
+    idx = child.expect(['[Pp]assword:', '# ', pexpect.EOF, pexpect.TIMEOUT])
+    if idx == 0:
+        child.sendline(RMDU_ROOT_PASS)
+        child.expect(['# ', pexpect.TIMEOUT])
+    elif idx != 1:
+        raise RuntimeError("Target did not offer an SSH password or shell prompt.")
+    print(f"{C_GREEN}[+] Authenticated as root!{C_RESET}")
+    return child
+
+def detect_firmware_profile(child):
+    """Probe /etc/version and flash MIBs over an open SSH session."""
+    child.sendline('cat /etc/version 2>/dev/null || true')
+    child.expect('# ')
+    version_text = child.before.decode(errors='ignore')
+
+    child.sendline('flash get SSH_ENABLE 2>&1 | head -n 1')
+    child.expect('# ')
+    ssh_enable_out = child.before.decode(errors='ignore')
+
+    child.sendline('flash get PORT_VLAN_TRUNK 2>&1 | head -n 1')
+    child.expect('# ')
+    trunk_out = child.before.decode(errors='ignore')
+
+    return classify_firmware_probe(version_text, ssh_enable_out, trunk_out)
+
+def execute_remote_ssh_pipeline(child, commands):
     # Retrieve MAC address for Web UI credentials
     target_mac = ""
     try:
@@ -346,13 +439,13 @@ def print_network_recovery_banner(parent_iface):
 def print_banner():
     print(f"{C_BOLD}{C_BLUE}" + "=" * 76)
     print("      COMTREND / JIO RMDU (JRDU4311) ZERO-TOUCH SWITCH PROVISIONER")
-    print("      Developers: junkmahn & Antigravity  |  Special Thanks: Pankaj2867")
+    print("      Developers: junkmahn & Antigravity")
     print("=" * 76 + f"{C_RESET}")
     print(f"{C_YELLOW}{C_BOLD}Important Port Wiring Rule for Fresh / Factory Units:{C_RESET}")
-    print(f"  1. Connect your PC Ethernet cable specifically into {C_GREEN}{C_BOLD}PORT 1 (Yellow){C_RESET}.")
-    print("     (Factory firmware restricts management VLAN 960 exclusively to Port 1).")
-    print("  2. Ensure RMDU is powered on via PoE injector on ANY other Yellow port (Ports 2–7).")
-    print(f"  3. Avoid Port 8 (Blue) during provisioning — Port 1 is required for VLAN 960.")
+    print(f"  1. Connect your PC Ethernet cable to:")
+    print(f"     • {C_GREEN}{C_BOLD}PORT 1 (Yellow){C_RESET} on R1.0.33+ firmware, OR")
+    print(f"     • {C_GREEN}{C_BOLD}PORT 7 (Yellow) / PORT 8 (Blue){C_RESET} on R1.0.8 firmware.")
+    print("  2. Ensure RMDU is powered on via PoE injector on another Yellow port (Ports 2–6).")
     print("-" * 76)
 
 def main():
@@ -420,62 +513,66 @@ def main():
         if not online:
             print(f"\n{C_RED}[!] Failed to reach RMDU at {RMDU_IP} over VLAN {VLAN_ID}.{C_RESET}")
             print("    Troubleshooting steps:")
-            print(f"    - {C_BOLD}{C_YELLOW}CRITICAL: Verify Ethernet cable is plugged into PORT 1 (Yellow).{C_RESET}")
-            print("      In factory firmware, Ports 2–7 block VLAN 960 to isolate tenants!")
+            print(f"    - {C_BOLD}{C_YELLOW}CRITICAL: Verify Ethernet cable is on the management VLAN 960 port:{C_RESET}")
+            print("      • R1.0.33+: PORT 1 (Yellow) — Ports 2–7 block VLAN 960.")
+            print("      • R1.0.8:   PORT 7 (Yellow) or PORT 8 (Blue) — Port 1 blocks VLAN 960.")
             print("    - Verify the RMDU PoE injector LED is lit on another port (e.g. Port 2).")
             print("    - Allow 45-60 seconds after power-on for Linux to finish booting.")
             teardown_vlan_interface(vlan_iface)
             sys.exit(1)
 
-    # Step 2: Trigger SSH remote activation
-    print(f"\n{C_BOLD}[Step 1/3] Activating Dropbear SSH over HTTP...{C_RESET}")
-    trigger_http_endpoint("SSH_ENABLE")
-    
-    # Wait for TCP 22 to open
-    ssh_ready = False
-    for _ in range(10):
-        if check_port_open(RMDU_IP, 22, timeout=1.0):
-            ssh_ready = True
-            break
-        time.sleep(0.5)
-        
+    # Step 2: Ensure Dropbear SSH is active (already running on R1.0.8, HTTP trigger on R1.0.33+)
+    print(f"\n{C_BOLD}[Step 1/3] Checking / Activating Dropbear SSH...{C_RESET}")
+    ssh_ready = check_port_open(RMDU_IP, 22, timeout=1.0)
+    if ssh_ready:
+        print(f"{C_GREEN}[+] SSH port 22 is already open (Dropbear running).{C_RESET}")
+    else:
+        trigger_http_endpoint("SSH_ENABLE")
+        for _ in range(10):
+            if check_port_open(RMDU_IP, 22, timeout=1.0):
+                ssh_ready = True
+                break
+            time.sleep(0.5)
+
     if not ssh_ready:
         print(f"{C_RED}[!] SSH port 22 did not open after HTTP trigger.{C_RESET}")
         if vlan_iface: teardown_vlan_interface(vlan_iface)
         sys.exit(1)
     print(f"{C_GREEN}[+] SSH service is UP and accepting connections!{C_RESET}")
 
-    # Step 3: Run the full conversion pipeline
-    print(f"\n{C_BOLD}[Step 2/3] Configuring Switch Hardware & Disabling Telemetry...{C_RESET}")
-    conversion_pipeline = [
-        ("Preserving Original Factory Configuration", "[ -f /hw_setting/hw.bin.orig ] || cp /hw_setting/hw.bin /hw_setting/hw.bin.orig; sync; ls -lh /hw_setting/hw.bin.orig"),
-        ("Dismantling ASIC Port Isolation", "port -i 0; flash set PORT_ISOLATION_MASK_GROUP1 0; flash get PORT_ISOLATION_MASK_GROUP1"),
-        ("Disabling Carrier VLANs in Flash MIB", "vlan -e 0; flash set VLAN_ENABLED 0; flash get VLAN_ENABLED"),
-        ("Disabling TR-069 & CWMP Phone-Home", "tr069 set tr069_enable 0; flash set CWMP_ENABLED 0; flash set CWMP_INFORM_ENABLE 0; flash get CWMP_ENABLED; flash get CWMP_INFORM_ENABLE"),
-        ("Disabling Jio MQTT Telemetry Daemon", "flash set MQTT_ENABLE 0; flash get MQTT_ENABLE"),
-        ("Committing Permanent SSH/Telnet Network Access", "flash set SSH_ENABLE 1; flash set TELNET_ENABLE 1; flash get SSH_ENABLE; flash get TELNET_ENABLE"),
-        ("Creating Persistent Flash Backup Copy", "cp /hw_setting/hw.bin /hw_setting/hw.bin.flat_switch_v2 2>/dev/null; sync; ls -lh /hw_setting/hw.bin.flat_switch_v2")
-    ]
-    
+    # Step 3: Detect firmware version and run the matching conversion pipeline
+    print(f"\n{C_BOLD}[Step 2/3] Detecting Firmware & Configuring Switch Hardware...{C_RESET}")
     target_mac = ""
+    fw_profile = "r1033"
+    ssh_child = None
     try:
-        target_mac = execute_remote_ssh_pipeline(conversion_pipeline)
+        ssh_child = open_ssh_session()
+        fw_profile, fw_version = detect_firmware_profile(ssh_child)
+        print(f"{C_CYAN}[*] Detected firmware:{C_RESET} {C_BOLD}{fw_version}{C_RESET} (profile: {fw_profile})\n")
+        conversion_pipeline = build_conversion_pipeline(fw_profile)
+        target_mac = execute_remote_ssh_pipeline(ssh_child, conversion_pipeline)
     except Exception as e:
         print(f"{C_RED}[!] Pipeline failed: {e}{C_RESET}")
+        if ssh_child is not None:
+            try:
+                ssh_child.close()
+            except Exception:
+                pass
         if vlan_iface: teardown_vlan_interface(vlan_iface)
         sys.exit(1)
 
     # Step 4: Issue Reboot and Clean Up
     print(f"\n{C_BOLD}[Step 3/3] Finalizing & Rebooting RMDU...{C_RESET}")
     try:
-        child = pexpect.spawn(f"ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {RMDU_ROOT_USER}@{RMDU_IP}", timeout=5)
-        child.expect('[Pp]assword:')
-        child.sendline(RMDU_ROOT_PASS)
-        child.expect('# ')
-        child.sendline('reboot')
-        child.expect(pexpect.EOF, timeout=3)
+        ssh_child.sendline('reboot')
+        ssh_child.expect(pexpect.EOF, timeout=3)
     except Exception:
         pass
+    finally:
+        try:
+            ssh_child.close()
+        except Exception:
+            pass
 
     if vlan_iface:
         teardown_vlan_interface(vlan_iface)
@@ -539,15 +636,17 @@ def main():
     print(f"      Username: {C_BOLD}admin{C_RESET}")
     print(f"      Password: {C_YELLOW}{C_BOLD}{web_pass}{C_RESET}   (Format: JRDU4311 + lowercase MAC)")
     print()
+    ssh_pass_display = "(none — Dropbear blank-password login)" if fw_profile == "r108" else RMDU_ROOT_PASS
     print(f"  • {C_BOLD}SSH Console Shell (TCP 22):{C_RESET}")
     print(f"      Command:  {C_CYAN}ssh root@192.168.33.1{C_RESET}")
     print(f"      Username: {C_BOLD}root{C_RESET}")
-    print(f"      Password: {C_YELLOW}{C_BOLD}YG*vd2!C2DL=LYXn3ni@{C_RESET}")
-    print()
-    print(f"  • {C_BOLD}Telnet Shell (TCP 23):{C_RESET}")
-    print(f"      Command:  {C_CYAN}telnet 192.168.33.1{C_RESET}")
-    print(f"      Username: {C_BOLD}root{C_RESET}")
-    print(f"      Password: {C_YELLOW}{C_BOLD}YG*vd2!C2DL=LYXn3ni@{C_RESET}")
+    print(f"      Password: {C_YELLOW}{C_BOLD}{ssh_pass_display}{C_RESET}")
+    if fw_profile != "r108":
+        print()
+        print(f"  • {C_BOLD}Telnet Shell (TCP 23):{C_RESET}")
+        print(f"      Command:  {C_CYAN}telnet 192.168.33.1{C_RESET}")
+        print(f"      Username: {C_BOLD}root{C_RESET}")
+        print(f"      Password: {C_YELLOW}{C_BOLD}YG*vd2!C2DL=LYXn3ni@{C_RESET}")
 
     print(f"\n{C_BOLD}{C_CYAN}How to Access the RMDU Web UI from Your Laptop:{C_RESET}")
     print("-" * 76)
