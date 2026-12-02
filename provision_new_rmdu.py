@@ -21,17 +21,22 @@
 
  Usage:
    sudo ./provision_new_rmdu.py [optional_interface_name]
+   sudo ./provision_new_rmdu.py --repair [optional_interface_name]
+   ./provision_new_rmdu.py --repair --uart [/dev/ttyACM0]
 ================================================================================
 """
 
+import argparse
 import sys
 import os
 import time
 import glob
+import select
 import signal
 import socket
 import shutil
 import subprocess
+import termios
 import urllib.request
 import pexpect
 
@@ -272,8 +277,12 @@ def build_conversion_pipeline(fw_profile):
         "[ -f /hw_setting/hw.bin.orig ] || cp /hw_setting/hw.bin /hw_setting/hw.bin.orig; sync; ls -lh /hw_setting/hw.bin.orig",
     )
     common_cwmp = (
-        "Disabling TR-069 & CWMP Phone-Home",
-        "tr069 set tr069_enable 0; flash set CWMP_ENABLED 0; flash set CWMP_INFORM_ENABLE 0; flash get CWMP_ENABLED; flash get CWMP_INFORM_ENABLE",
+        "Disabling TR-069, CWMP & NTP Phone-Home",
+        "tr069 set tr069_enable 0; flash set CWMP_ENABLED 0; flash set CWMP_INFORM_ENABLE 0; flash set CWMP_FLAG 0; flash set NTP_ENABLED 0; killall cwmpClient ntp_inet 2>/dev/null || true; flash get CWMP_ENABLED; flash get CWMP_INFORM_ENABLE; flash get CWMP_FLAG; flash get NTP_ENABLED",
+    )
+    common_dhcp_snooping = (
+        "Disabling DHCP Snooping on All Ports",
+        "flash set DHCP_SNOOPING_ENABLED 0; echo 0 > /proc/rtl865x/switch_dhcp_snooping 2>/dev/null || true; flash get DHCP_SNOOPING_ENABLED",
     )
     common_mqtt = (
         "Disabling Jio MQTT Telemetry Daemon",
@@ -287,19 +296,21 @@ def build_conversion_pipeline(fw_profile):
         "Dismantling ASIC Port Isolation",
         "port -i 0; flash set PORT_ISOLATION_MASK_GROUP1 0; flash get PORT_ISOLATION_MASK_GROUP1",
     )
+    common_untrunk = (
+        "Unblocking Untagged Frames on All 8 Ports",
+        "flash set PORT_VLAN_TRUNK 0000000000000000; flash get PORT_VLAN_TRUNK",
+    )
 
     if fw_profile == "r108":
         return [
             common_backup,
             common_isolation,
-            (
-                "Unblocking Untagged Frames on All 8 Ports",
-                "flash set PORT_VLAN_TRUNK 0000000000000000; flash get PORT_VLAN_TRUNK",
-            ),
+            common_untrunk,
             (
                 "Replacing Carrier VLANs with Flat Untagged VLAN 10",
                 "flash set VLAN_TBL_NUM 0; flash set VLAN_ENABLED 1; vlan -a -i 10 -p 0 -m 0x1ff -t 0x100; vlan -l; flash get VLAN_ENABLED; flash get VLAN_TBL_NUM",
             ),
+            common_dhcp_snooping,
             common_cwmp,
             common_mqtt,
             common_final_backup,
@@ -308,10 +319,12 @@ def build_conversion_pipeline(fw_profile):
     return [
         common_backup,
         common_isolation,
+        common_untrunk,
         (
             "Disabling Carrier VLANs in Flash MIB",
             "vlan -e 0; flash set VLAN_ENABLED 0; flash get VLAN_ENABLED",
         ),
+        common_dhcp_snooping,
         common_cwmp,
         common_mqtt,
         (
@@ -385,6 +398,162 @@ def execute_remote_ssh_pipeline(child, commands):
 
     return target_mac
 
+
+def discover_uart_ports():
+    """Return sorted list of candidate USB/ACM serial ports."""
+    ports = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
+    return ports
+
+
+class UartSession:
+    """Minimal stdlib 38400 8N1 serial shell session with byte-paced writes."""
+
+    def __init__(self, device, baud=termios.B38400, char_delay=0.008):
+        self.device = device
+        self.char_delay = char_delay
+        self.fd = os.open(device, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        attrs = termios.tcgetattr(self.fd)
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        attrs[3] = 0
+        attrs[4] = attrs[5] = baud
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def _read_until(self, markers=("# ", "login:", "Password:"), timeout=3.0):
+        end = time.time() + timeout
+        buf = b""
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.1)
+            if r:
+                chunk = os.read(self.fd, 4096)
+                if chunk:
+                    buf += chunk
+                    text = buf.decode(errors="replace")
+                    if any(m in text for m in markers):
+                        return text
+        return buf.decode(errors="replace")
+
+    def run_cmd(self, cmd, timeout=3.0):
+        # Drain any pending noise
+        while select.select([self.fd], [], [], 0.02)[0]:
+            if not os.read(self.fd, 4096):
+                break
+        for ch in (cmd + "\n").encode():
+            os.write(self.fd, bytes([ch]))
+            time.sleep(self.char_delay)
+        return self._read_until(("# ",), timeout=timeout)
+
+    def ensure_shell(self):
+        out = self.run_cmd("", timeout=1.5)
+        if "# " in out:
+            return
+        if "login:" in out:
+            out = self.run_cmd(RMDU_ROOT_USER, timeout=2.0)
+        if "Password:" in out:
+            out = self.run_cmd(RMDU_ROOT_PASS, timeout=2.0)
+        if "# " not in out:
+            out = self.run_cmd("", timeout=1.5)
+        if "# " not in out:
+            raise RuntimeError(f"Could not get '#' root shell prompt on {self.device}.")
+
+
+def _repair_single_uart_unit(uart_device):
+    """Run the full UART repair pipeline on a single connected unit and return (mac, fw_profile)."""
+    print(f"{C_CYAN}[*] Opening UART console {uart_device} at 38400 8N1...{C_RESET}")
+    sess = UartSession(uart_device)
+    try:
+        sess.ensure_shell()
+        print(f"{C_GREEN}[+] UART root shell ready.{C_RESET}")
+
+        version_text = sess.run_cmd("cat /etc/version 2>/dev/null || true", timeout=2.0)
+        ssh_enable_out = sess.run_cmd("flash get SSH_ENABLE 2>&1 | head -n 1", timeout=2.0)
+        trunk_out = sess.run_cmd("flash get PORT_VLAN_TRUNK 2>&1 | head -n 1", timeout=2.0)
+        fw_profile, fw_version = classify_firmware_probe(version_text, ssh_enable_out, trunk_out)
+        print(f"{C_CYAN}[*] Detected firmware:{C_RESET} {C_BOLD}{fw_version}{C_RESET} (profile: {fw_profile})\n")
+
+        mac_out = sess.run_cmd("cat /sys/class/net/br0/address", timeout=1.5)
+        target_mac = ""
+        for tok in mac_out.split():
+            if len(tok) == 17 and tok.count(":") == 5:
+                target_mac = tok.lower()
+
+        pipeline = build_conversion_pipeline(fw_profile)
+        total = len(pipeline)
+        for i, (desc, c) in enumerate(pipeline, 1):
+            print(f" {C_BOLD}[{i}/{total}]{C_RESET} {desc}...")
+            raw = sess.run_cmd(c, timeout=4.0)
+            verified_lines = [
+                line.strip() for line in raw.strip().splitlines()
+                if ("=" in line and not line.strip().startswith(("flash ", "port ", "tr069 ", "vlan ")))
+                or ("hw.bin" in line and not line.strip().startswith("cp "))
+            ]
+            if verified_lines:
+                print(f"      └─ {C_GREEN}Verified in Flash:{C_RESET} {', '.join(verified_lines)}")
+            else:
+                print(f"      └─ {C_GREEN}Done{C_RESET}")
+
+        print(f"\n{C_CYAN}[*] Syncing flash and rebooting switch...{C_RESET}")
+        sess.run_cmd("sync && reboot", timeout=1.5)
+        print(f"{C_GREEN}[+] UART repair complete! Wait ~45s for the switch to finish rebooting.{C_RESET}")
+        if target_mac:
+            print(f"    Web UI password: {C_YELLOW}JRDU4311{target_mac.replace(':', '').lower()}{C_RESET}")
+        return target_mac, fw_profile
+    finally:
+        sess.close()
+
+
+def run_uart_repair(uart_device=None, batch=False):
+    """Recover stuck RMDU(s) over 38400 8N1 UART when Ethernet is unreachable."""
+    print(f"{C_BOLD}{C_BLUE}" + "=" * 76)
+    print("      COMTREND / JIO RMDU (JRDU4311) — UART REPAIR MODE")
+    print("=" * 76 + f"{C_RESET}")
+
+    if not uart_device:
+        ports = discover_uart_ports()
+        if not ports:
+            print(f"{C_RED}[!] No serial adapters found (/dev/ttyACM* or /dev/ttyUSB*).{C_RESET}")
+            sys.exit(1)
+        uart_device = ports[0]
+        if len(ports) > 1:
+            print(f"{C_CYAN}[*] Found serial ports: {', '.join(ports)} (using {uart_device}){C_RESET}")
+
+    if not batch:
+        _repair_single_uart_unit(uart_device)
+        return
+
+    print(f"{C_YELLOW}[*] BATCH MODE: press Enter to repair each unit, or 'q' + Enter to finish.{C_RESET}")
+    results = []
+    unit_idx = 0
+    while True:
+        choice = input(
+            f"\n{C_BOLD}[Unit #{unit_idx + 1}]{C_RESET} Connect UART to next powered-on unit and press "
+            f"{C_BOLD}[Enter]{C_RESET} ('q' to quit): "
+        ).strip().lower()
+        if choice in ("q", "quit", "exit"):
+            break
+        unit_idx += 1
+        try:
+            mac, fw_profile = _repair_single_uart_unit(uart_device)
+            results.append((unit_idx, mac or "unknown", fw_profile, "OK"))
+        except (Exception, SystemExit) as exc:
+            print(f"{C_RED}[!] Unit #{unit_idx} failed: {exc}{C_RESET}")
+            results.append((unit_idx, "unknown", "-", f"FAILED: {exc}"))
+
+    print(f"\n{C_BOLD}{C_BLUE}" + "=" * 76)
+    print(f" UART BATCH SUMMARY ({sum(1 for r in results if r[3] == 'OK')}/{len(results)} succeeded)")
+    print("=" * 76 + f"{C_RESET}")
+    for idx, mac, fw, status in results:
+        pw = f"JRDU4311{mac.replace(':', '').lower()}" if mac != "unknown" else "-"
+        print(f"  #{idx:<2} | MAC: {mac:<17} | FW: {fw:<5} | PW: {pw:<20} | {status}")
+
 def wait_for_adapter_settled(parent_iface, had_default_route_before, max_wait=10):
     """Poll (don't just sleep-and-hope) for NetworkManager to finish reconnecting the
     adapter after we hand it back with managed=yes. Deliberately does NOT ping any
@@ -448,16 +617,56 @@ def print_banner():
     print("  2. Ensure RMDU is powered on via PoE injector on another Yellow port (Ports 2–6).")
     print("-" * 76)
 
-def main():
+def parse_cli_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Comtrend / Jio RMDU (JRDU4311) Zero-Touch Switch Provisioner & Repair Tool"
+    )
+    parser.add_argument("interface", nargs="?", help="Optional Ethernet interface (e.g. eth0, eno1)")
+    parser.add_argument(
+        "--repair",
+        action="store_true",
+        help="Repair an already-converted or stuck unit (disables DHCP snooping, CWMP_FLAG, NTP, and fixes R1.0.8 VLAN/trunk)",
+    )
+    parser.add_argument(
+        "--uart",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        metavar="DEVICE",
+        help="Use 38400 8N1 UART serial console for --repair (auto-detects /dev/ttyACM* or /dev/ttyUSB* if omitted)",
+    )
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Loop through multiple units in --repair --uart mode (press Enter between units, 'q' to finish)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_cli_args(argv)
+    if args.batch and args.uart is None:
+        print(f"{C_RED}[!] --batch is only supported together with --repair --uart.{C_RESET}")
+        sys.exit(1)
+    if args.uart is not None:
+        if not args.repair:
+            print(f"{C_RED}[!] --uart is only supported together with --repair.{C_RESET}")
+            sys.exit(1)
+        uart_dev = None if args.uart == "__AUTO__" else args.uart
+        run_uart_repair(uart_dev, batch=args.batch)
+        return
+
     if os.geteuid() != 0:
         print(f"{C_RED}[!] Error: Root privileges are required to configure VLAN network interfaces.{C_RESET}")
         print(f"    Please re-run with sudo: {C_BOLD}sudo {sys.argv[0]}{C_RESET}")
         sys.exit(1)
         
     print_banner()
+    if args.repair:
+        print(f"{C_YELLOW}{C_BOLD}[*] REPAIR MODE: will fix DHCP snooping, CWMP/NTP flags, and VLAN/trunk config.{C_RESET}")
     
     global SELECTED_PARENT_IFACE
-    cli_arg = sys.argv[1] if len(sys.argv) > 1 else None
+    cli_arg = args.interface
     parent_iface = select_interface_interactively(cli_arg)
     SELECTED_PARENT_IFACE = parent_iface
     
@@ -518,6 +727,12 @@ def main():
             print("      • R1.0.8:   PORT 7 (Yellow) or PORT 8 (Blue) — Port 1 blocks VLAN 960.")
             print("    - Verify the RMDU PoE injector LED is lit on another port (e.g. Port 2).")
             print("    - Allow 45-60 seconds after power-on for Linux to finish booting.")
+            if args.repair:
+                ports = discover_uart_ports()
+                print(f"\n{C_YELLOW}[!] If an R1.0.8 unit had VLAN_ENABLED=0 applied earlier, Ethernet is detached.{C_RESET}")
+                if ports:
+                    print(f"    Detected serial port(s): {', '.join(ports)}")
+                print(f"    Recover over UART with: {C_BOLD}{sys.argv[0]} --repair --uart{C_RESET}")
             teardown_vlan_interface(vlan_iface)
             sys.exit(1)
 
